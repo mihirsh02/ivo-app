@@ -139,7 +139,7 @@ public partial class MainWindow
             if (Cli.RecentlyLimited(cfg)) result = "skipped · out of quota recently";
             else
             {
-                try { await CheckProvider(cfg, t => now.Text = $"{cfg.Name} · {t}", ct); result = Summary(cfg); }
+                try { await CheckProviderCore(cfg, t => now.Text = $"{cfg.Name} · {t}", ct); result = Summary(cfg); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { result = "stopped part-way · models not reached keep their earlier results"; }
                 catch (Exception ex) { result = "couldn't check · " + ex.Message; }
             }

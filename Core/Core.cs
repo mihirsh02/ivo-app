@@ -50,6 +50,8 @@ public class Settings
     public bool ActivityNudge { get; set; } = true;        // a nudge after an hour straight of videos, games or social
     public bool Journal { get; set; } = true;              // Ivo keeps a journal of what you talk about each day
     public string Provider { get; set; } = "";
+    public AccountIdentity? IdentityAccount { get; set; }
+    public List<DeviceIdentity> IdentityDevices { get; set; } = [];
     public List<ProviderCfg> Providers { get; set; } = [];
     public Dictionary<string, string> Models { get; set; } = new();
     public string Effort { get; set; } = "off";
@@ -350,7 +352,7 @@ public static class Store
     // The personal parts of settings (to-dos, memories, profile, schedules, saved prompts, gateway key, Portal contacts,
     // webhook addresses) live in Settings.Vault,
     // sealed with the data key while the lock is on. The rest (the lock itself, theme, window) must be readable before unlock.
-    static readonly string[] Private = ["Todos", "Memories", "Profile", "Schedules", "Prompts", "GatewayKey", "SearchKey", "Stars", "Projects", "PortalContacts", "Webhooks"];
+    static readonly string[] Private = ["Todos", "Memories", "Profile", "Schedules", "Prompts", "GatewayKey", "SearchKey", "Stars", "Projects", "PortalContacts", "Webhooks", "IdentityAccount", "IdentityDevices"];
     static bool vaultOpen;   // the private fields in memory are the real ones (not the empty stand-ins of a sealed launch)
 
     // after the first unlock: fill the private fields from the vault

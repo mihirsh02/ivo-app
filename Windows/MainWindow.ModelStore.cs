@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using Ivo.Core;
 
 namespace Ivo;
 
@@ -85,22 +86,71 @@ public partial class MainWindow
                     body.Children.Add(warn);
                 }
                 var bar = new ProgressBar { Height = 4, Margin = new Thickness(15, 8, 0, 0), Visibility = Visibility.Collapsed };
-                var act = new Button { Content = inUse ? "In use" : have ? "Use it" : $"Download ({Size(o.SizeMb)})", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(15, 10, 0, 4),
+                var act = new Button { Content = inUse ? "In use" : have ? "Use it" : $"Download ({Size(o.SizeMb)})", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(15, 10, 8, 4),
                                        HorizontalAlignment = HorizontalAlignment.Left, IsEnabled = !inUse };
+                var actions = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+                actions.Children.Add(act);
                 if (!inUse) act.Style = (Style)FindResource("Shimmer");
                 act.Click += async (_, _) =>
                 {
                     if (!have)
                     {
                         act.IsEnabled = false; bar.Visibility = Visibility.Visible;
-                        try { await IvoModel.Download(o, new Progress<double>(p => { bar.Value = p * 100; act.Content = $"Downloading… {p:P0}"; }), CancellationToken.None); }
-                        catch (Exception ex) { _ = Notice("Couldn't download it", ex.Message); Draw(); return; }
+                        using var downloadCts = new CancellationTokenSource();
+                        var flowId = OperationFlow.Begin("Model installation", $"Downloading {o.Name}", "Preparing download…");
+                        var cancel = new Button { Content = "Cancel", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(0, 10, 8, 4), HorizontalAlignment = HorizontalAlignment.Left };
+                        cancel.Click += (_, _) => { downloadCts.Cancel(); cancel.IsEnabled = false; cancel.Content = "Cancelling…"; };
+                        actions.Children.Add(cancel);
+                        try
+                        {
+                            await IvoModel.Download(o, new Progress<double>(p =>
+                            {
+                                bar.Value = p * 100; act.Content = $"Downloading… {p:P0}";
+                                OperationFlow.Update(flowId, $"Downloading {o.Name} · {p:P0}", p);
+                            }), downloadCts.Token);
+                            OperationFlow.Finish(flowId, FlowState.Completed, $"{o.Name} is downloaded and ready to use. It was not activated.");
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            OperationFlow.Finish(flowId, FlowState.Cancelled, $"Download of {o.Name} was cancelled.");
+                            Draw(); return;
+                        }
+                        catch (Exception ex)
+                        {
+                            OperationFlow.Finish(flowId, FlowState.Failed, ex.Message);
+                            _ = Notice("Couldn't download it", ex.Message); Draw(); return;
+                        }
+                        Draw();
+                        _ = Notice("Download complete", $"{o.Name} is ready. Choose Use it to make it active; your current model hasn't changed.");
+                        return;
                     }
                     IvoModel.Unload();
                     S.SmarterChatFile = IvoModel.Custom = file == IvoModel.Default ? "" : file; S.SmarterChat = IvoModel.On = true;
                     SaveSettings(); DrawAssistantCard(); Draw();
                 };
-                body.Children.Add(bar); body.Children.Add(act);
+                body.Children.Add(bar);
+                if (have)
+                {
+                    var remove = new Button { Content = "Remove", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(0, 10, 0, 4), HorizontalAlignment = HorizontalAlignment.Left };
+                    remove.Click += async (_, _) =>
+                    {
+                        if (!await Confirm("Remove this model?", $"Delete {o.Name} from this PC? Your chats and other models won't change.", "Remove", danger: true)) return;
+                        var selected = string.Equals(IvoModel.File, file, StringComparison.OrdinalIgnoreCase);
+                        if (selected) IvoModel.Unload();
+                        try { System.IO.File.Delete(file); }
+                        catch (Exception ex) { await Notice("Couldn't remove the model", ex.Message); Draw(); return; }
+                        if (selected)
+                        {
+                            var fallback = IvoModel.Catalog.Select(candidate => System.IO.Path.Combine(IvoModel.Dir, candidate.File))
+                                .FirstOrDefault(path => !path.Equals(file, StringComparison.OrdinalIgnoreCase) && System.IO.File.Exists(path));
+                            S.SmarterChatFile = IvoModel.Custom = fallback == null || fallback == IvoModel.Default ? "" : fallback;
+                            if (fallback == null) S.SmarterChat = IvoModel.On = false;
+                        }
+                        SaveSettings(); DrawAssistantCard(); Draw();
+                    };
+                    actions.Children.Add(remove);
+                }
+                body.Children.Add(actions);
             }
             var row = new Border { CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 6, 4, 6), Cursor = Cursors.Hand, Child = body, Background = Brushes.Transparent };
             if (open) row.SetResourceReference(Border.BackgroundProperty, "InputBg");

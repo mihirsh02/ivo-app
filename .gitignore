@@ -6,5 +6,6 @@ installer/cert/
 *.user
 .vs/
 cleanup-report.md
+.ivo-meta/
 __pycache__/
 *_wpftmp.csproj

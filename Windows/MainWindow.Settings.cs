@@ -7,12 +7,14 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using Ivo.Core;
 
 namespace Ivo;
 
 // Settings: its side panel and sections, providers and keys, appearance, data & privacy, about.
 public partial class MainWindow
 {
+    readonly ReportCenter reportCenter = new(Store.Dir);
     // ---------- appearance ----------
 
     void Theme_Checked(object s, RoutedEventArgs e)
@@ -186,6 +188,8 @@ public partial class MainWindow
         ["agents"] = ("CLI tools", "Claude Code, Copilot CLI, Codex… with their own sign-in."),
         ["subagents"] = ("Agents", "Specialists your chat hands work to."),
         ["routing"] = ("Routing", "Auto, key pools, and Ivo as a gateway."),
+        ["marketplace"] = ("Marketplace", "Discover models, voices, integrations and tools; manage what's installed."),
+        ["identity"] = ("Identity & devices", "Encrypted account identity and paired-device access."),
         ["discover"] = ("Scan this PC", "Find AI tools here, and check which models work."),
         ["skills"] = ("Skills", "Know-how loaded when a task needs it."),
         ["tools"] = ("Tools (MCP)", "Extra tools. Work in chats with a folder open."),
@@ -229,7 +233,7 @@ public partial class MainWindow
     // each section's panel on the Settings page
     Dictionary<string, FrameworkElement> SectionPanels() => new()
     {
-            ["overview"] = OverviewTab, ["profile"] = ProfileTab, ["providers"] = KeysTab, ["gateways"] = KeysTab, ["agents"] = AgentsTab, ["subagents"] = SubagentsTab, ["discover"] = DiscoverTab, ["routing"] = RoutingTab, ["skills"] = SkillsTab, ["tools"] = ToolsTab, ["connections"] = ConnectionsTab,
+            ["overview"] = OverviewTab, ["profile"] = ProfileTab, ["providers"] = KeysTab, ["gateways"] = KeysTab, ["agents"] = AgentsTab, ["subagents"] = SubagentsTab, ["discover"] = DiscoverTab, ["marketplace"] = MarketplaceTab, ["identity"] = IdentityTab, ["routing"] = RoutingTab, ["skills"] = SkillsTab, ["tools"] = ToolsTab, ["connections"] = ConnectionsTab,
             ["prompts"] = PromptsTab, ["appearance"] = LookTab, ["general"] = GeneralTab, ["calendar"] = CalendarTab, ["spending"] = SpendingTab, ["lock"] = LockTab, ["notifications"] = NotificationsTab, ["chats"] = ChatsTab, ["assistant"] = AssistantTab, ["widgets"] = WidgetsTab, ["voice"] = VoiceTab, ["tasks"] = TasksTab, ["shortcuts"] = ShortcutsTab, ["usage"] = UsageTab, ["data"] = DataTab, ["privacy"] = PrivacyTab, ["about"] = AboutTab,
     };
 
@@ -252,6 +256,8 @@ public partial class MainWindow
             case "calendar": ShowCalendarSettings(); break;
             case "chats": ShowChatPrefs(); break;
             case "discover": if (scanStop == null) DrawModelPicks(); break;
+            case "marketplace": DrawMarketplace(); break;
+            case "identity": DrawIdentity(); break;
             case "providers" or "gateways":
                 if (section == "providers") ShowOllama();
                 if (keysCategory != section) { keysCategory = section; editing = null; AddButtonText.Text = "Add"; AddKey.Password = ""; FillPresets(); }
@@ -290,6 +296,8 @@ public partial class MainWindow
         Counttools.Text = N(Mcp.Servers.Count(m => m.Ready));
         Countprompts.Text = N(S.Prompts.Count);
         Countconnections.Text = N(Connections.Accounts.Count());
+        Countmarketplace.Text = N(CapabilityCatalog.Build(S).Count(x => x.Installed));
+        Countidentity.Text = N(S.IdentityDevices.Count);
     }
 
     // Overview: one card per section (icon, name, what it's for); a click opens it.
@@ -308,9 +316,11 @@ public partial class MainWindow
             ("routing", "\uE8AB", "Auto, fallbacks, key pools, gateway."),
             ("spending", "\uE8C7", "Daily limit, budgets, pricey models."),
             ("discover", "\uE773", "Find AI tools already installed."),
+            ("marketplace", "\uE71C", "Discover models, voices, tools and integrations."),
             ("general", "\uE713", "Startup, web pages, clock."),
             ("calendar", "\uE787", "Calendars, holidays, regional calendar."),
             ("lock", "\uE72E", "PIN or password, auto-lock."),
+            ("identity", "\uE77B", "Account fingerprint and paired-device revocation."),
             ("assistant", "\uE99A", "Blub's packs, introduction and tour."),
             ("chats", "\uE8BD", "Default model, sending, spelling."),
             ("appearance", "\uE790", "Theme, layout, text size."),
@@ -401,8 +411,10 @@ public partial class MainWindow
         EmbedModelBox.Text = S.EmbedModel; KnowledgeStatus.Text = Knowledge.Status;
         FailLogInfo.Text = System.IO.File.Exists(Store.FailLog) ? $"{System.IO.File.ReadLines(Store.FailLog).Count()} entries · {new System.IO.FileInfo(Store.FailLog).Length / 1024} KB" : "No failures logged yet";
         ChatCounts.Text = $"{allChats.Count} saved chat{(allChats.Count == 1 ? "" : "s")} · {allChats.Count(c => c.Archived)} archived · {allChats.Sum(c => c.Messages.Count)} messages";
+        if (ReportsList != null) DrawReports();
     }
     void OpenData_Click(object s, RoutedEventArgs e) => Process.Start("explorer.exe", $"\"{Store.Dir}\"");
+    void QuickText_Click(object s, RoutedEventArgs e) => new QuickTextWindow { Owner = this }.Show();
     void Dev_Changed(object s, RoutedEventArgs e) { S.Developer = DevBox.IsChecked == true; SaveSettings(); ShowData(); }
     void FailLog_Click(object s, RoutedEventArgs e)
     {
@@ -411,28 +423,72 @@ public partial class MainWindow
     }
     void FailLogClear_Click(object s, RoutedEventArgs e) { try { System.IO.File.Delete(Store.FailLog); } catch { } ShowData(); }
 
-    // One zip to send with a problem: the failure and crash logs, and the settings with every key, token and memory removed.
+    // Create a local report: failure/crash logs and settings with keys, tokens, private content and memories removed.
     async void BugReport_Click(object s, RoutedEventArgs e)
     {
-        var dlg = new Microsoft.Win32.SaveFileDialog { FileName = $"Ivo report {DateTime.Now:yyyy-MM-dd HHmm}.zip", Filter = "Zip|*.zip" };
-        if (dlg.ShowDialog(this) != true) return;
         try
         {
             var safe = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(S))!;
             foreach (var p in safe.Providers) p.Key = p.Key == "" ? "" : "(removed)";
             safe.LockHash = safe.LockWrap = safe.Vault = ""; safe.LockCodes.Clear(); safe.Stars.Clear(); safe.Projects.Clear(); safe.Profile = null; safe.Connections.Clear(); safe.SearchKey = ""; safe.GatewayKey = ""; safe.GoogleTasksClient = ""; safe.GoogleTasksToken = ""; safe.Memories.Clear();
-            await Task.Run(() =>
+            var bytes = await Task.Run(() =>
             {
-                using var zip = System.IO.Compression.ZipFile.Open(dlg.FileName, System.IO.Compression.ZipArchiveMode.Create);
+                using var stream = new System.IO.MemoryStream();
+                using var zip = new System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true);
                 foreach (var f in new[] { Store.FailLog, System.IO.Path.Combine(Store.Dir, "crash.log") }.Where(System.IO.File.Exists)) System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(zip, f, System.IO.Path.GetFileName(f));
                 using (var w = new System.IO.StreamWriter(zip.CreateEntry("settings-without-keys.json").Open()))
                     w.Write(System.Text.Json.JsonSerializer.Serialize(safe, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-                using var i = new System.IO.StreamWriter(zip.CreateEntry("system.txt").Open());
-                i.Write($"Ivo {System.Reflection.Assembly.GetExecutingAssembly().GetName().Version}\nWindows {Environment.OSVersion}\n.NET {Environment.Version}\n{DateTime.Now:yyyy-MM-dd HH:mm}\n");
+                using (var i = new System.IO.StreamWriter(zip.CreateEntry("system.txt").Open()))
+                i.Write($"Ivo {System.Reflection.Assembly.GetExecutingAssembly().GetName().Version}\nBuild: {System.Reflection.Assembly.GetExecutingAssembly().GetName().Version}\nRelease channel: local build\nOS: {Environment.OSVersion}\nArchitecture: {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}\nDevice type: Windows desktop\n.NET {Environment.Version}\nTimestamp: {DateTimeOffset.Now:O}\nModule: Ivo diagnostics\nOperation: manual report creation\n");
+                zip.Dispose();
+                return stream.ToArray();
             });
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{dlg.FileName}\"") { UseShellExecute = true });
+            var report = reportCenter.Save(bytes);
+            DrawReports();
+            await Notice("Report saved on this PC", $"Stored at {report.Path}. Open it below to export or prepare an email draft; nothing was sent.");
         }
-        catch (Exception ex) { _ = Notice("Couldn't export the report", ex.Message); }
+        catch (Exception ex) { _ = Notice("Couldn't save the report", ex.Message); }
+    }
+
+    void DrawReports()
+    {
+        ReportsList.Children.Clear();
+        var reports = reportCenter.List();
+        if (reports.Count == 0)
+        {
+            var empty = new TextBlock { Text = "Reports you create will stay on this PC until you delete them.", FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "Dim"); ReportsList.Children.Add(empty); return;
+        }
+        foreach (var report in reports)
+        {
+            var label = new TextBlock { Text = $"{report.CreatedLocal:g} · {report.SizeBytes / 1024:N0} KB", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            label.SetResourceReference(TextBlock.ForegroundProperty, "Fg");
+            Button Small(string text, RoutedEventHandler click) { var b = new Button { Content = text, Padding = new Thickness(9, 4, 9, 4), Margin = new Thickness(5, 0, 0, 0) }; b.Click += click; return b; }
+            var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var remove = Small("Delete", async (_, _) =>
+            {
+                if (!await Confirm("Delete this report?", "The locally stored report archive will be permanently removed.", "Delete", danger: true)) return;
+                try { reportCenter.Delete(report.Id); DrawReports(); } catch (Exception ex) { await Notice("Couldn't delete report", ex.Message); }
+            });
+            var email = Small("Prepare email…", async (_, _) =>
+            {
+                var subject = Uri.EscapeDataString("Ivo bug report");
+                var body = Uri.EscapeDataString("Please attach the Ivo report archive selected in File Explorer. Review the report before sending; Ivo has not sent anything.");
+                try { Process.Start(new ProcessStartInfo($"mailto:?subject={subject}&body={body}") { UseShellExecute = true }); }
+                catch { }
+                try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{report.Path}\"") { UseShellExecute = true }); }
+                catch (Exception ex) { await Notice("Email draft unavailable", $"The report remains saved at {report.Path}. {ex.Message}"); }
+            });
+            var export = Small("Download…", (_, _) =>
+            {
+                var dialog = new Microsoft.Win32.SaveFileDialog { FileName = $"Ivo report {report.CreatedLocal:yyyy-MM-dd HHmm}.zip", Filter = "Ivo report|*.zip", OverwritePrompt = true };
+                if (dialog.ShowDialog(this) != true) return;
+                try { reportCenter.ExportCopy(report.Id, dialog.FileName); }
+                catch (Exception ex) { _ = Notice("Couldn't export report", ex.Message); }
+            });
+            DockPanel.SetDock(remove, Dock.Right); DockPanel.SetDock(email, Dock.Right); DockPanel.SetDock(export, Dock.Right);
+            row.Children.Add(remove); row.Children.Add(email); row.Children.Add(export); row.Children.Add(label); ReportsList.Children.Add(row);
+        }
     }
 
     void Knowledge_Click(object s, RoutedEventArgs e)
@@ -740,7 +796,19 @@ public partial class MainWindow
 
 
     // List a provider's models and send each a tiny test message (4 at a time), saving which ones answer.
+    // All checks are queued through checkQueue so only one provider is checked at a time, even when you
+    // click the button on several provider cards.
+    readonly SemaphoreSlim checkQueue = new(1, 1);
+
     public async Task CheckProvider(ProviderCfg cfg, Action<string> report, CancellationToken ct = default)
+    {
+        report("Queued…");
+        await checkQueue.WaitAsync(ct);
+        try { await CheckProviderCore(cfg, report, ct); }
+        finally { checkQueue.Release(); }
+    }
+
+    async Task CheckProviderCore(ProviderCfg cfg, Action<string> report, CancellationToken ct)
     {
         if (Cli.Of(cfg) is { } cli)
         {
@@ -805,12 +873,12 @@ public partial class MainWindow
     }
 
     // OpenRouter's public list of models: for each, whether it takes tools (the agent's file, command and connection tools)
+    static readonly System.Net.Http.HttpClient openRouterHttp = new(Net.Handler()) { Timeout = TimeSpan.FromSeconds(60) };
     static async Task<Dictionary<string, (bool Known, bool Tools)>> OpenRouterCatalog()
     {
         try
         {
-            using var web = new System.Net.Http.HttpClient(Net.Handler()) { Timeout = TimeSpan.FromSeconds(60) };
-            var json = System.Text.Json.Nodes.JsonNode.Parse(await web.GetStringAsync("https://openrouter.ai/api/v1/models"));
+            var json = System.Text.Json.Nodes.JsonNode.Parse(await openRouterHttp.GetStringAsync("https://openrouter.ai/api/v1/models"));
             return (json?["data"] as System.Text.Json.Nodes.JsonArray ?? []).Where(m => m != null).ToDictionary(
                 m => (string?)m!["id"] ?? "",
                 m => (true, (m!["supported_parameters"] as System.Text.Json.Nodes.JsonArray ?? []).Any(p => (string?)p == "tools")));

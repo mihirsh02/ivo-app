@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Ivo.Core;
 
 namespace Ivo;
 
@@ -137,33 +138,37 @@ public partial class MainWindow
     // ---------- triggers: daily tasks that run when files change, not at a time ----------
     static bool Triggered(Scheduled x) => x.Repeat == "files";
     readonly Dictionary<string, System.IO.FileSystemWatcher> watchers = [];
-    readonly Dictionary<string, HashSet<string>> changedFiles = [];
-    readonly Dictionary<string, DateTime> quietUntil = [];
+    readonly Dictionary<string, FileChangeBuffer> fileChanges = [];
 
     void RunTriggers()
     {
         var mine = S.Schedules.Where(x => x.On && x.Kind == "task" && Triggered(x)).ToList();
         // folders: a watcher each; a change waits for 30 quiet seconds, then the task runs with the list of changed files
-        foreach (var id in watchers.Keys.Where(id => !mine.Any(x => x.Id == id && x.Repeat == "files")).ToList()) { watchers[id].Dispose(); watchers.Remove(id); }
+        foreach (var id in watchers.Keys.Where(id => !mine.Any(x => x.Id == id && x.Repeat == "files")).ToList())
+        {
+            watchers[id].Dispose(); watchers.Remove(id); fileChanges.Remove(id);
+        }
         foreach (var x in mine.Where(x => x.Repeat == "files" && System.IO.Directory.Exists(x.Folder) && !watchers.ContainsKey(x.Id)))
         {
-            var w = new System.IO.FileSystemWatcher(x.Folder!) { IncludeSubdirectories = true, EnableRaisingEvents = true,
-                                                                NotifyFilter = System.IO.NotifyFilters.FileName | System.IO.NotifyFilters.LastWrite | System.IO.NotifyFilters.DirectoryName };
-            var id = x.Id;
-            void Seen(string path) { if (System.Text.RegularExpressions.Regex.IsMatch(path, @"[\\/](\.git|bin|obj|node_modules)[\\/]")) return;
-                                     lock (changedFiles) { (changedFiles.TryGetValue(id, out var set) ? set : changedFiles[id] = []).Add(path); quietUntil[id] = DateTime.Now.AddSeconds(30); } }
-            w.Changed += (_, e) => Seen(e.FullPath); w.Created += (_, e) => Seen(e.FullPath); w.Deleted += (_, e) => Seen(e.FullPath); w.Renamed += (_, e) => Seen(e.FullPath);
-            watchers[x.Id] = w;
+            try
+            {
+                var id = x.Id;
+                var buffer = new FileChangeBuffer(x.Folder!);
+                var w = new System.IO.FileSystemWatcher(x.Folder!) { IncludeSubdirectories = true, EnableRaisingEvents = true,
+                                                                    NotifyFilter = System.IO.NotifyFilters.FileName | System.IO.NotifyFilters.LastWrite | System.IO.NotifyFilters.DirectoryName };
+                void Seen(string path) => buffer.Record(path, DateTimeOffset.Now);
+                w.Changed += (_, e) => Seen(e.FullPath); w.Created += (_, e) => Seen(e.FullPath); w.Deleted += (_, e) => Seen(e.FullPath); w.Renamed += (_, e) => { Seen(e.OldFullPath); Seen(e.FullPath); };
+                w.Error += (_, e) => Store.Fail($"File trigger · {x.Text.Split('\n')[0]}", "The file watcher overflowed or stopped: " + e.GetException().Message);
+                fileChanges[id] = buffer; watchers[id] = w;
+            }
+            catch (Exception ex) { Store.Fail($"File trigger · {x.Text.Split('\n')[0]}", ex.Message); }
         }
         foreach (var x in mine.Where(x => x.Repeat == "files" && !running.Contains(x.Id)))
         {
-            List<string> files;
-            lock (changedFiles)
-            {
-                if (!changedFiles.TryGetValue(x.Id, out var set) || set.Count == 0 || quietUntil.GetValueOrDefault(x.Id) > DateTime.Now) continue;
-                files = [.. set.Take(50)]; set.Clear();
-            }
-            FireTrigger(x, "Files that changed in " + x.Folder + ":\n" + string.Join("\n", files.Select(f => "- " + System.IO.Path.GetRelativePath(x.Folder!, f))));
+            if (!fileChanges.TryGetValue(x.Id, out var buffer) || !buffer.TryDrain(DateTimeOffset.Now, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), out var files, out var omitted)) continue;
+            var listing = string.Join("\n", files.Take(50).Select(f => "- " + System.IO.Path.GetRelativePath(x.Folder!, f)));
+            var hidden = Math.Max(0, omitted + files.Count - 50);
+            FireTrigger(x, "Files that changed in " + x.Folder + ":\n" + listing + (hidden > 0 ? $"\n- … and {hidden} more (batch capped to keep the task concise)" : ""));
         }
     }
 

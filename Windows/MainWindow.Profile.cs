@@ -404,8 +404,9 @@ public partial class MainWindow
                 var path = f;
                 pick.Checked += (_, _) => { S.SmarterChatFile = IvoModel.Custom = standard ? "" : path; IvoModel.Unload(); SaveSettings(); };
                 var line = new DockPanel { Margin = new Thickness(0, 0, 0, 4), MaxWidth = 560, HorizontalAlignment = HorizontalAlignment.Left };
-                var x = RemoveButton("Remove this model", () =>
+                var x = RemoveButton("Remove this model", async () =>
                 {
+                    if (!await Confirm("Remove this model?", $"Delete {label} from this PC? This doesn't affect chats or other models.", "Remove", danger: true)) return;
                     if (IvoModel.File == path) { IvoModel.Unload(); S.SmarterChatFile = IvoModel.Custom = ""; }
                     try { System.IO.File.Delete(path); } catch (Exception ex) { _ = Notice("Couldn't remove it", ex.Message); }
                     if (!IvoModel.Ready && System.IO.Directory.GetFiles(IvoModel.Dir, "*.gguf").FirstOrDefault() is { } next) S.SmarterChatFile = IvoModel.Custom = next;
@@ -424,13 +425,16 @@ public partial class MainWindow
             get = Btn($"Download the standard model ({IvoModel.SizeMb:0} MB)", async () =>
             {
                 get!.IsEnabled = false; bar.Visibility = Visibility.Visible;
+                var downloaded = false;
                 try
                 {
                     await IvoModel.Download(new Progress<double>(p => { bar.Value = p * 100; get.Content = $"Downloading… {p:P0}"; }), CancellationToken.None);
-                    S.SmarterChat = IvoModel.On = true; SaveSettings();
+                    downloaded = true;
+                    SaveSettings();
                 }
                 catch (Exception ex) { _ = Notice("Couldn't download the model", ex.Message); }
                 DrawAssistantCard();
+                if (downloaded) _ = Notice("Download complete", "The model is ready. Turn on ‘Use a model for her replies’ when you want to activate it; your current setting hasn't changed.");
             }, main: true);
             row.Children.Add(get); row.Children.Add(bar);
         }

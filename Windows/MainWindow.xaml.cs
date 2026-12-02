@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -15,6 +16,8 @@ public partial class MainWindow : Window
     public Settings S { get; }
     public Dictionary<string, List<string>> ModelCache { get; } = new();   // live model lists, per provider, per session
     readonly List<ChatPane> panes = [];
+    List<string> recentSearches = [];
+    bool showSearchHistory;
     ChatPane active = null!;
     // Code mode's chat: a pane of its own, kept alive beside Chat mode's, so switching modes rebuilds nothing
     ChatPane? codePane;
@@ -265,6 +268,38 @@ public partial class MainWindow : Window
     bool showArchived;
 
     List<Chat> allChats = [];
+    IReadOnlyList<Ivo.Core.SearchHit> unifiedHits = [];
+    Ivo.Core.SearchKind? searchKindFilter;
+    int searchSort;
+    int searchDateRange;
+    List<Ivo.Core.SearchDocument> SearchDocuments(string query)
+    {
+        var docs = allChats.Where(c => !c.Incognito && !c.Space.Equals("portal", StringComparison.OrdinalIgnoreCase))
+            .Select(c => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Chat, c.Id, c.Title,
+                string.Join("\n", c.Messages.Select(m => m.Text)), c.Updated, c.Archived)).ToList();
+        if (Store.Sealed) return docs;
+        docs.AddRange(S.Todos.Select(t => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Todo, t.Id, t.Text,
+            string.Join(" ", new[] { t.List, string.Join(" ", t.Tags), string.Join(" ", t.Steps.Select(s => s.Text)) }), t.Created)));
+        docs.AddRange(S.Schedules.Select(x => new Ivo.Core.SearchDocument(
+            x.Kind switch { "task" => Ivo.Core.SearchKind.Task, "plan" => Ivo.Core.SearchKind.Schedule, _ => Ivo.Core.SearchKind.Reminder },
+            x.Id, x.Text, string.Join(" ", x.Category, x.Folder, x.LastResult), x.When)));
+        docs.AddRange(S.Memories.Select((m, i) => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Memory, i.ToString(), "Memory", m, DateTime.MinValue)));
+        docs.AddRange(S.Projects.Select(p => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Project, p.Key, p.Key,
+            string.Join(" ", p.Value.Instructions, p.Value.Folder, p.Value.Model, p.Value.Provider), DateTime.MinValue)));
+        docs.AddRange(OperationFlow.Snapshot().Select(x => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Activity, x.Id.ToString(), x.Title,
+            string.Join(" ", x.Group, x.Detail, string.Join(" ", x.Steps.Select(step => step.Text))), x.UpdatedAt.LocalDateTime)));
+        docs.AddRange(Subagents.All().Select(a => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Agent, a.File, a.Name,
+            string.Join(" ", a.Description, a.Instructions, a.Model), File.Exists(a.File) ? File.GetLastWriteTime(a.File) : DateTime.MinValue)));
+        foreach (var project in S.Projects.Values.Where(p => !string.IsNullOrWhiteSpace(p.Folder)))
+            docs.AddRange(Subagents.All(project.Folder).Where(a => a.Project).Select(a => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Agent, a.File, a.Name,
+                string.Join(" ", a.Description, a.Instructions, a.Model), File.Exists(a.File) ? File.GetLastWriteTime(a.File) : DateTime.MinValue)));
+        docs.AddRange(S.Providers.Select(p => new Ivo.Core.SearchDocument(Ivo.Core.SearchKind.Integration, p.Name, p.Name,
+            string.Join(" ", p.Kind, p.BaseUrl), DateTime.MinValue)));
+        foreach (var passage in Knowledge.SearchCachedWords(query, 200).GroupBy(p => p.File, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
+            docs.Add(new(Ivo.Core.SearchKind.Document, passage.File, Path.GetFileName(passage.File), passage.Text,
+                File.Exists(Path.Combine(S.KnowledgeFolder, passage.File)) ? File.GetLastWriteTime(Path.Combine(S.KnowledgeFolder, passage.File)) : DateTime.MinValue));
+        return docs;
+    }
     void RefreshChats()
     {
         allChats = Store.LoadChats(); ShowChats();
@@ -278,8 +313,10 @@ public partial class MainWindow : Window
     {
         loading = true;
         var q = ChatSearch.Text.Trim();
+        unifiedHits = q == "" ? [] : Ivo.Core.UnifiedSearch.Query(q, SearchDocuments(q));
+        var chatIds = unifiedHits.Where(h => h.Kind == Ivo.Core.SearchKind.Chat).Select(h => h.Id).ToHashSet(StringComparer.Ordinal);
         var list = q != ""
-            ? allChats.Where(c => c.Space != "code" && (c.Title.Contains(q, StringComparison.OrdinalIgnoreCase) || c.Messages.Any(m => m.Text.Contains(q, StringComparison.OrdinalIgnoreCase)))).ToList()
+            ? allChats.Where(c => c.Space != "code" && !c.Incognito && !c.Space.Equals("portal", StringComparison.OrdinalIgnoreCase) && chatIds.Contains(c.Id)).ToList()
             : allChats.Where(c => c.Space != "code" && c.Archived == showArchived)
                       .OrderBy(c => c.Area == "Recent").ThenByDescending(c => c.Pinned).ThenBy(c => c.Group).ThenBy(c => c.Rank).ThenByDescending(c => c.Updated).ToList();
         var view = new System.Windows.Data.ListCollectionView(list);
@@ -289,9 +326,14 @@ public partial class MainWindow : Window
             view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(Chat.SubGroup)));
         }
         Chats.ItemsSource = view;
+        var showingHistory = q == "" && showSearchHistory;
+        UnifiedSearchScroll.Visibility = q != "" || showingHistory ? Visibility.Visible : Visibility.Collapsed;
+        Chats.Visibility = q == "" && !showingHistory ? Visibility.Visible : Visibility.Collapsed;
+        if (q != "") DrawUnifiedSearchResults();
+        else if (showingHistory) DrawRecentSearches();
         Chats.SelectedItem = list.FirstOrDefault(c => c.Id == active?.Chat.Id);
         var archived = allChats.Count(c => c.Archived);
-        ChatsLabel.Text = q != "" ? $"{list.Count} matching chat{(list.Count == 1 ? "" : "s")}" : showArchived ? "Archived chats" : "";
+        ChatsLabel.Text = q != "" ? $"{unifiedHits.Count} results across {unifiedHits.Select(h => h.Kind).Distinct().Count()} areas" : showingHistory ? "Recent searches" : showArchived ? "Archived chats" : "";
         ChatsLabel.Visibility = ChatsLabel.Text == "" ? Visibility.Collapsed : Visibility.Visible;
         ArchiveToggle.Content = showArchived ? "\uE72B" : "\uE7B8";
         ArchiveToggle.ToolTip = showArchived ? "Back to chats" : $"Archived chats ({archived})";
@@ -300,11 +342,146 @@ public partial class MainWindow : Window
         loading = false;
     }
 
-    void ChatSearch_Changed(object s, TextChangedEventArgs e) => ShowChats();
+    void ChatSearch_Changed(object s, TextChangedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(ChatSearch.Text)) showSearchHistory = false;
+        ShowChats();
+    }
+    void SearchHistory_Click(object sender, RoutedEventArgs e)
+    {
+        showSearchHistory = !showSearchHistory;
+        if (showSearchHistory) ChatSearch.Clear();
+        ShowChats();
+    }
+    void DrawRecentSearches()
+    {
+        UnifiedSearchResults.Children.Clear();
+        var header = new DockPanel { Margin = new Thickness(8, 4, 8, 8) };
+        var clear = new Button { Content = "Clear history", Style = (Style)FindResource("Plain"), Padding = new Thickness(7, 3, 7, 3), FontSize = 10.5, IsEnabled = recentSearches.Count > 0 };
+        clear.Click += (_, _) => { recentSearches.Clear(); DrawRecentSearches(); };
+        DockPanel.SetDock(clear, Dock.Right); header.Children.Add(clear);
+        header.Children.Add(new TextBlock { Text = recentSearches.Count == 0 ? "No recent searches yet" : "Recent searches · kept until Ivo closes", Foreground = (Brush)FindResource("Dim"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+        UnifiedSearchResults.Children.Add(header);
+        foreach (var query in recentSearches)
+        {
+            var item = new Button { Content = query, HorizontalContentAlignment = HorizontalAlignment.Left, Style = (Style)FindResource("Plain"), Padding = new Thickness(10, 7, 8, 7), Margin = new Thickness(0, 1, 0, 1), ToolTip = "Search again" };
+            item.Click += (_, _) => { showSearchHistory = false; ChatSearch.Text = query; ChatSearch.Focus(); };
+            UnifiedSearchResults.Children.Add(item);
+        }
+    }
     void ChatSearch_KeyDown(object s, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape) { e.Handled = true; ChatSearch.Text = ""; }
-        else if (e.Key == Key.Enter && Chats.Items.Count > 0 && Chats.Items[0] is Chat c) { e.Handled = true; OpenChat(c, side: false); }
+        if (e.Key == Key.Escape) { e.Handled = true; showSearchHistory = false; ChatSearch.Text = ""; }
+        else if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(ChatSearch.Text))
+        {
+            e.Handled = true;
+            recentSearches = Ivo.Core.UnifiedSearch.AddRecent(recentSearches, ChatSearch.Text).ToList();
+            if (unifiedHits.Count > 0) OpenSearchHit(unifiedHits[0]);
+        }
+    }
+
+    void DrawUnifiedSearchResults()
+    {
+        UnifiedSearchResults.Children.Clear();
+        var suggestions = Ivo.Core.UnifiedSearch.Suggest(ChatSearch.Text, recentSearches, unifiedHits);
+        if (suggestions.Count > 0)
+        {
+            UnifiedSearchResults.Children.Add(new TextBlock { Text = "Suggestions", Margin = new Thickness(8, 4, 8, 2), FontSize = 10.5, Foreground = (Brush)FindResource("Dim") });
+            var suggestionPanel = new WrapPanel { Margin = new Thickness(4, 0, 4, 4) };
+            foreach (var suggestion in suggestions)
+            {
+                var button = new Button { Content = suggestion, Style = (Style)FindResource("Plain"), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(2), FontSize = 10.5, ToolTip = "Use suggestion" };
+                button.Click += (_, _) => { ChatSearch.Text = suggestion; ChatSearch.Focus(); ChatSearch.CaretIndex = ChatSearch.Text.Length; };
+                suggestionPanel.Children.Add(button);
+            }
+            UnifiedSearchResults.Children.Add(suggestionPanel);
+        }
+        var kinds = unifiedHits.Select(h => h.Kind).Distinct().OrderBy(k => k.ToString()).ToArray();
+        var chips = new WrapPanel { Margin = new Thickness(4, 2, 4, 6) };
+        Button Chip(string label, bool selected, Action click)
+        {
+            var b = new Button { Content = label, Style = (Style)FindResource("Plain"), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(2), FontSize = 10.5, Tag = label };
+            b.Background = selected ? Shell.B("#394151") : Brushes.Transparent;
+            b.Click += (_, _) => click();
+            return b;
+        }
+        chips.Children.Add(Chip("All", searchKindFilter == null, () => { searchKindFilter = null; DrawUnifiedSearchResults(); }));
+        foreach (var kind in kinds)
+        {
+            var count = unifiedHits.Count(h => h.Kind == kind);
+            chips.Children.Add(Chip($"{kind} · {count}", searchKindFilter == kind, () => { searchKindFilter = searchKindFilter == kind ? null : kind; DrawUnifiedSearchResults(); }));
+        }
+        UnifiedSearchResults.Children.Add(chips);
+
+        var controls = new DockPanel { Margin = new Thickness(6, 0, 6, 6) };
+        var sort = new ComboBox { Width = 112, FontSize = 11, Padding = new Thickness(4, 3, 4, 3), ToolTip = "Sort search results" };
+        sort.Items.Add("Best match"); sort.Items.Add("Newest"); sort.Items.Add("Oldest"); sort.SelectedIndex = searchSort;
+        sort.SelectionChanged += (_, _) => { searchSort = Math.Max(0, sort.SelectedIndex); DrawUnifiedSearchResults(); };
+        DockPanel.SetDock(sort, Dock.Right); controls.Children.Add(sort);
+        var dates = new ComboBox { Width = 112, FontSize = 11, Padding = new Thickness(4, 3, 4, 3), Margin = new Thickness(0, 0, 6, 0), ToolTip = "Limit results by date" };
+        foreach (var label in new[] { "Any time", "Past day", "Past week", "Past month", "Past year" }) dates.Items.Add(label);
+        dates.SelectedIndex = searchDateRange;
+        dates.SelectionChanged += (_, _) => { searchDateRange = Math.Max(0, dates.SelectedIndex); DrawUnifiedSearchResults(); };
+        DockPanel.SetDock(dates, Dock.Right); controls.Children.Add(dates);
+        var clearFilter = new Button { Content = "Clear", Style = (Style)FindResource("Plain"), Padding = new Thickness(6, 3, 6, 3), FontSize = 10.5, ToolTip = "Clear category and date filters" };
+        clearFilter.Click += (_, _) => { searchKindFilter = null; searchDateRange = 0; DrawUnifiedSearchResults(); };
+        controls.Children.Add(clearFilter);
+        UnifiedSearchResults.Children.Add(controls);
+
+        var cutoff = searchDateRange switch { 1 => DateTime.Now.AddDays(-1), 2 => DateTime.Now.AddDays(-7), 3 => DateTime.Now.AddDays(-30), 4 => DateTime.Now.AddDays(-365), _ => (DateTime?)null };
+        var visible = Ivo.Core.UnifiedSearch.Refine(unifiedHits, searchKindFilter, cutoff, (Ivo.Core.SearchSort)Math.Clamp(searchSort, 0, 2));
+        if (visible.Count == 0)
+        {
+            UnifiedSearchResults.Children.Add(new TextBlock { Text = unifiedHits.Count == 0 ? "No matching items" : "No results in this category or date range", Margin = new Thickness(12, 10, 8, 8), Foreground = (Brush)FindResource("Dim"), TextWrapping = TextWrapping.Wrap });
+            return;
+        }
+        foreach (var group in visible.GroupBy(h => h.Kind))
+        {
+            UnifiedSearchResults.Children.Add(new TextBlock { Text = $"{group.Key}  ·  {group.Count()}", Margin = new Thickness(8, 12, 8, 4), FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("Dim") });
+            foreach (var hit in group.Take(30))
+            {
+                var title = hit.Title.Length == 0 ? hit.Kind.ToString() : hit.Title;
+                var body = hit.Snippet.Length == 0 ? (hit.Archived ? "Archived conversation" : hit.Kind.ToString()) : hit.Snippet;
+                var content = new StackPanel();
+                content.Children.Add(new TextBlock { Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = (Brush)FindResource("Fg"), TextTrimming = TextTrimming.CharacterEllipsis });
+                content.Children.Add(new TextBlock { Text = body, FontSize = 11, Foreground = (Brush)FindResource("Dim"), TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 34, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
+                var button = new Button { Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch, Style = (Style)FindResource("Plain"), Padding = new Thickness(10, 8, 8, 8), Margin = new Thickness(0, 1, 0, 1), Tag = hit, ToolTip = $"Open {hit.Kind}" };
+                button.Click += SearchResult_Click;
+                UnifiedSearchResults.Children.Add(button);
+            }
+        }
+    }
+
+    void SearchResult_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: Ivo.Core.SearchHit hit }) { recentSearches = Ivo.Core.UnifiedSearch.AddRecent(recentSearches, ChatSearch.Text).ToList(); OpenSearchHit(hit); }
+    }
+
+    void OpenSearchHit(Ivo.Core.SearchHit hit)
+    {
+        switch (hit.Kind)
+        {
+            case Ivo.Core.SearchKind.Chat when allChats.FirstOrDefault(c => c.Id == hit.Id) is { } chat:
+                OpenChat(chat, side: false); break;
+            case Ivo.Core.SearchKind.Project when allChats.FirstOrDefault(c => string.Equals(c.Group, hit.Id, StringComparison.OrdinalIgnoreCase)) is { } projectChat:
+                OpenChat(projectChat, side: false); break;
+            case Ivo.Core.SearchKind.Todo: OpenPlanner("todo"); break;
+            case Ivo.Core.SearchKind.Task: OpenPlanner("task"); break;
+            case Ivo.Core.SearchKind.Schedule: OpenPlanner("plan"); break;
+            case Ivo.Core.SearchKind.Reminder: OpenPlanner("reminder"); break;
+            case Ivo.Core.SearchKind.Memory:
+                OpenSettings("profile"); DrawMemories(); break;
+            case Ivo.Core.SearchKind.Activity: OpenActivity(); break;
+            case Ivo.Core.SearchKind.Agent: OpenSettings("agents"); break;
+            case Ivo.Core.SearchKind.Integration: OpenSettings("providers"); break;
+            case Ivo.Core.SearchKind.Document:
+                var root = Path.GetFullPath(S.KnowledgeFolder);
+                var file = Path.GetFullPath(Path.Combine(root, hit.Id));
+                if (!file.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(file)) break;
+                try { Process.Start(new ProcessStartInfo { FileName = file, UseShellExecute = true }); }
+                catch (Exception ex) { _ = Notice("Couldn't open this document", ex.Message); }
+                break;
+        }
     }
 
     // A sidebar heading: open unless the user folded it; clicking folds or opens it.

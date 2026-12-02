@@ -35,6 +35,19 @@ public static class Knowledge
                       .OrderByDescending(x => x.n).ThenBy(x => x.p.Text.Length).Take(max).Select(x => x.p)];
     }
 
+    /// <summary>Search only the already-built local index. This path never refreshes files or calls an embedding provider.</summary>
+    public static IReadOnlyList<Passage> SearchCachedWords(string query, int max = 100)
+    {
+        if (Store.Sealed || max <= 0) return [];
+        index ??= Load();
+        if (index != null && !Path.GetFullPath(index.Folder).Equals(Path.GetFullPath(Planner.S.KnowledgeFolder), StringComparison.OrdinalIgnoreCase)) return [];
+        var words = Regex.Matches(query.ToLowerInvariant(), @"[\p{L}\p{N}]{2,}").Select(m => m.Value).Distinct().ToArray();
+        if (words.Length == 0) return [];
+        return (index?.Passages ?? []).Select(p => (Passage: p, Score: words.Count(w => p.Text.Contains(w, StringComparison.OrdinalIgnoreCase) || p.File.Contains(w, StringComparison.OrdinalIgnoreCase))))
+            .Where(x => x.Score > 0).OrderByDescending(x => x.Score).ThenBy(x => x.Passage.File, StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Clamp(max, 1, 500)).Select(x => x.Passage).ToArray();
+    }
+
     public static float Cosine(float[] a, float[] b)
     {
         double dot = 0, na = 0, nb = 0;

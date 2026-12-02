@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using Ivo.Core;
 
 namespace Ivo;
 
@@ -11,6 +12,8 @@ namespace Ivo;
 // hour, and your top apps and sites, each one movable to another kind.
 public partial class MainWindow
 {
+    readonly ActivityFlow OperationFlow = new();
+    Action? flowRedraw;
     readonly TextBlock railNow = new() { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     readonly TextBlock railWpm = new() { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock railTime = new() { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
@@ -21,6 +24,7 @@ public partial class MainWindow
         Activity.Overrides = S.ActivityKinds; Activity.On = S.ActivityOn; Activity.Nudges = S.ActivityNudge;
         Activity.Start();
         Activity.Listen();
+        OperationFlow.Changed += () => Dispatcher.BeginInvoke(() => { if (panelKey == "activity") flowRedraw?.Invoke(); });
         foreach (var t in new[] { railNow, railWpm, railTime }) t.SetResourceReference(TextBlock.ForegroundProperty, "Dim");
         FrameworkElement Item(string glyph, TextBlock text, string tip, Action? click = null)
         {
@@ -94,6 +98,29 @@ public partial class MainWindow
         void Draw()
         {
             page.Children.Clear();
+            var operations = OperationFlow.Snapshot();
+            if (operations.Count > 0)
+            {
+                var operationList = new StackPanel();
+                operationList.Children.Add(Text("Live operations", 15, bold: true));
+                foreach (var operation in operations)
+                {
+                    var status = operation.State switch { FlowState.Running => "In progress", FlowState.Completed => "Completed", FlowState.Failed => "Failed", _ => "Cancelled" };
+                    var heading = new DockPanel();
+                    var dismiss = new Button { Content = "Dismiss", Style = (Style)FindResource("Ghost"), IsEnabled = operation.State != FlowState.Running, Padding = new Thickness(9, 3, 9, 3) };
+                    var id = operation.Id;
+                    dismiss.Click += (_, _) => OperationFlow.Dismiss(id);
+                    DockPanel.SetDock(dismiss, Dock.Right); heading.Children.Add(dismiss);
+                    heading.Children.Add(new StackPanel { Children = { Text(operation.Title, 13.5, bold: true), Text($"{operation.Group} · {status}", 11.5, dim: true) } });
+                    operationList.Children.Add(heading);
+                    if (!string.IsNullOrWhiteSpace(operation.Detail)) { var detail = Text(operation.Detail, 12, dim: true); detail.TextWrapping = TextWrapping.Wrap; detail.Margin = new Thickness(0, 5, 0, 0); operationList.Children.Add(detail); }
+                    if (operation.Progress is { } progress) operationList.Children.Add(new ProgressBar { Minimum = 0, Maximum = 1, Value = progress, Height = 5, Margin = new Thickness(0, 8, 0, 2) });
+                    if (operation.Steps.Count > 0) operationList.Children.Add(Text(string.Join("  ·  ", operation.Steps.TakeLast(3).Select(s => s.Text)), 11, dim: true));
+                    var separator = new Border { Height = 1, Margin = new Thickness(0, 12, 0, 12) }; separator.SetResourceReference(Border.BackgroundProperty, "Separator"); operationList.Children.Add(separator);
+                }
+                if (operationList.Children.Count > 1) operationList.Children.RemoveAt(operationList.Children.Count - 1);
+                page.Children.Add(Card(operationList));
+            }
             var day = Activity.DayOf(DateTime.Today.AddDays(-activityBack));
             string KindOf(string app) => Activity.KindOf(app, day.Kinds.GetValueOrDefault(app, "Other"));
             var total = day.Total;
@@ -240,6 +267,7 @@ public partial class MainWindow
             page.Children.Add(note);
         }
         Draw();
+        flowRedraw = Draw;
         var lastDraw = DateTime.Now;
         activityRedraw = () => { if (activityBack != 0 || DateTime.Now - lastDraw < TimeSpan.FromSeconds(30)) return false; lastDraw = DateTime.Now; Draw(); return true; };   // today's numbers, fresh every half minute while open
         OpenPanel("activity", "Activity", "", "#22C55E", new Grid { Children = { page } });

@@ -2,6 +2,8 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using Ivo;
+using Ivo.Core;
+
 
 // Checks for the parts where a quiet mistake costs data or leaks secrets. Files only in a temp folder, never Ivo's own.
 // a data folder of their own, set before anything reads Ivo's (Store.Dir), so nothing here can touch your real data
@@ -12,6 +14,154 @@ Journal.On = MoodLog.On = false;   // the checks' chats stay out of a journal an
 var online = Environment.GetEnvironmentVariable("IVO_CHECKS_OFFLINE") == null;   // the relay checks send real messages, which count against ntfy.sh's daily quota
 void Check(string name, bool ok) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name); if (!ok) failed++; }
 bool Throws(Action a) { try { a(); return false; } catch { return true; } }
+
+// ---------- shared operation Activity Flow ----------
+{
+    var flow = new ActivityFlow();
+    var first = flow.Begin("Model installation", "Download model", "Starting");
+    var second = flow.Begin("Agent task", "Summarize notes");
+    Check("activity flow keeps unrelated work in separate groups", flow.Snapshot().Select(x => x.Group).Distinct().Count() == 2);
+    Check("activity flow updates a grouped operation with bounded progress", flow.Update(first, "Halfway", 0.5, "Downloaded 50%") && flow.Snapshot().Single(x => x.Id == first).Progress == 0.5);
+    Check("activity flow records completion and retains it until dismissed", flow.Finish(first, FlowState.Completed, "Ready") && flow.Snapshot().Any(x => x.Id == first && x.State == FlowState.Completed));
+    Check("activity flow cannot dismiss active work", !flow.Dismiss(second));
+    Check("activity flow dismisses completed entries explicitly", flow.Dismiss(first) && flow.Snapshot().All(x => x.Id != first));
+    Check("activity flow prevents updates after completion", !flow.Update(first, "late update", 1));
+}
+
+// ---------- local unified search ----------
+{
+    var docs = new[]
+    {
+        new SearchDocument(SearchKind.Chat, "c1", "Project Alpha", "Discussing the launch plan", DateTime.UtcNow),
+        new SearchDocument(SearchKind.Todo, "t1", "Review launch", "project alpha", DateTime.UtcNow.AddDays(-1)),
+        new SearchDocument(SearchKind.Chat, "private", "Project Alpha secret", "launch details", DateTime.UtcNow, Private: true),
+        new SearchDocument(SearchKind.Chat, "portal", "Project Alpha", "launch", DateTime.UtcNow, Portal: true),
+    };
+    var hits = UnifiedSearch.Query("alpha launch", docs);
+    Check("unified search ranks title hits before weaker body-only matches", hits.Count == 2 && hits[0].Id == "c1");
+    Check("unified search supports case-insensitive partial token matches", UnifiedSearch.Query("LAUN", docs).Any(x => x.Id == "c1"));
+    Check("unified search excludes private and Portal documents", hits.All(x => x.Id is not ("private" or "portal")));
+    Check("unified search applies a bounded result limit", UnifiedSearch.Query("launch", docs, 1).Count == 1);
+    Check("unified search returns no results for an empty query", UnifiedSearch.Query(" ", docs).Count == 0);
+    Check("unified search category refinement filters without losing other source results", UnifiedSearch.Refine(hits, SearchKind.Todo).Single().Id == "t1");
+    Check("unified search can sort by newest and oldest", UnifiedSearch.Refine(hits, sort: SearchSort.Newest).First().Id == "c1" && UnifiedSearch.Refine(hits, sort: SearchSort.Oldest).First().Id == "t1");
+    Check("unified search date refinement excludes undated or older items", UnifiedSearch.Refine(hits, updatedAfter: DateTime.UtcNow.AddHours(-1)).All(x => x.Id == "c1"));
+    var recent = UnifiedSearch.AddRecent(["Alpha plans", "Other", "alpha plans"], "  Alpha plans ");
+    Check("recent search history trims, deduplicates and promotes queries", recent.SequenceEqual(["Alpha plans", "Other"]));
+    Check("recent search history is bounded", UnifiedSearch.AddRecent(Enumerable.Range(0, 12).Select(x => $"query{x}"), "new").Count == 10);
+    Check("search suggestions combine matching recent queries and result titles", UnifiedSearch.Suggest("pro", ["Project Alpha"], hits).Contains("Project Alpha"));
+}
+
+// ---------- Ivo Drop: Quick Text ----------
+{
+    Check("quick text transforms case without changing input", QuickText.Transform("Ivo", "uppercase") == "IVO");
+    Check("quick text collapses whitespace", QuickText.Transform("  hello\n   world  ", "collapse-whitespace") == "hello world");
+    Check("quick text sorts lines deterministically", QuickText.Transform("zeta\nAlpha", "sort-lines") == "Alpha" + Environment.NewLine + "zeta");
+    Check("quick text removes duplicate lines case-insensitively", QuickText.Transform("one\nONE\ntwo", "unique-lines") == "one" + Environment.NewLine + "two");
+    Check("quick text URL encode and decode round trip", QuickText.Transform(QuickText.Transform("hello world & Ivo", "url-encode"), "url-decode") == "hello world & Ivo");
+    Check("quick text formats valid JSON", QuickText.Transform("{\"ok\":true}", "json-format").Contains("\n"));
+    Check("quick text rejects unknown transformations", Throws(() => QuickText.Transform("text", "run-command")));
+}
+
+// ---------- local report retention ----------
+{
+    var temp = Directory.CreateTempSubdirectory("ivo-report-checks");
+    try
+    {
+        var center = new ReportCenter(temp.FullName);
+        var report = center.Save([1, 2, 3, 4]);
+        Check("report center retains a saved archive locally", center.List().Single().Id == report.Id && File.ReadAllBytes(report.Path).SequenceEqual(new byte[] { 1, 2, 3, 4 }));
+        var copy = Path.Combine(temp.FullName, "download.zip");
+        center.ExportCopy(report.Id, copy);
+        Check("report center exports a copy without removing the local report", File.ReadAllBytes(copy).SequenceEqual(new byte[] { 1, 2, 3, 4 }) && center.List().Count == 1);
+        Check("report center refuses to overwrite a selected destination", Throws(() => center.ExportCopy(report.Id, copy)));
+        Check("report center deletes only the selected report", center.Delete(report.Id) && center.List().Count == 0 && !center.Delete(report.Id));
+        Check("report center rejects empty archives", Throws(() => center.Save([])));
+    }
+    finally { temp.Delete(recursive: true); }
+}
+
+// ---------- bounded automation file-trigger batches ----------
+{
+    var root = Path.Combine(Path.GetTempPath(), "ivo-trigger-checks", Guid.NewGuid().ToString("N"));
+    var now = DateTimeOffset.UtcNow;
+    var buffer = new FileChangeBuffer(root, capacity: 2);
+    Check("file trigger ignores generated build/cache and temporary paths", !buffer.Record(Path.Combine(root, "obj", "out.cs"), now) && !buffer.Record(Path.Combine(root, "notes.tmp"), now));
+    Check("file trigger rejects paths outside the watched root", !buffer.Record(Path.Combine(root + "-other", "secret.txt"), now));
+    buffer.Record(Path.Combine(root, "one.txt"), now);
+    buffer.Record(Path.Combine(root, "two.txt"), now.AddSeconds(10));
+    buffer.Record(Path.Combine(root, "three.txt"), now.AddSeconds(20));
+    Check("file trigger waits for quiet period during a burst", !buffer.TryDrain(now.AddSeconds(40), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), out _, out _));
+    Check("file trigger caps memory and reports omitted files", buffer.TryDrain(now.AddSeconds(50), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), out var changes, out var omitted) && changes.Count == 2 && omitted == 1);
+    buffer.Record(Path.Combine(root, "continuous.txt"), now);
+    Check("file trigger maximum wait bounds continuous activity", buffer.TryDrain(now.AddMinutes(2), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), out _, out _));
+}
+
+// ---------- capability catalog ----------
+{
+    var settings = new Settings { Providers = [new ProviderCfg { Name = "Ollama", Kind = "ollama", BaseUrl = "http://localhost:11434" }],
+        Models = new() { ["Ollama/llama3"] = "" } };
+    var extra = new[] { new CapabilityItem("plugin:weather", "Weather", CapabilityKind.Plugin, "Forecast tool", "Example", false, true, true, ["forecast"], ["network"]) };
+    var catalog = CapabilityCatalog.Build(settings, extra);
+    Check("capability catalog keeps distinct types", catalog.Any(x => x.Kind == CapabilityKind.Model) && catalog.Any(x => x.Kind == CapabilityKind.Plugin));
+    Check("capability catalog filters by kind and text", CapabilityCatalog.Search(catalog, new("forecast", CapabilityKind.Plugin)).Count == 1);
+    Check("capability catalog marks configured local models", catalog.Single(x => x.Id == "model:Ollama/llama3").Local);
+    Check("capability catalog serializes metadata", CapabilityCatalog.ToJson(catalog).Contains("weather", StringComparison.OrdinalIgnoreCase));
+    Check("marketplace discovery has offers or setup guidance across categories", Enum.GetValues<CapabilityKind>().All(kind => catalog.Any(x => x.Kind == kind && !x.Installed)));
+    var coder = new CapabilityItem("model:local/coder", "Coder", CapabilityKind.Model, Local: true, Capabilities: ["chat", "coding"]);
+    var audioGenerator = new CapabilityItem("model:cloud/audio", "Audio", CapabilityKind.Model, Local: false, Capabilities: ["audio-generation"]);
+    Check("marketplace capability filters use declared model metadata", CapabilityCatalog.MatchesCapabilities(coder, ["Chat & Reasoning", "Coding"]));
+    Check("marketplace capability filters require every selected capability", !CapabilityCatalog.MatchesCapabilities(coder, ["Coding", "Vision"]));
+    Check("audio generation is not confused with audio understanding", !CapabilityCatalog.MatchesCapabilities(audioGenerator, ["Audio Understanding"]));
+    Check("unknown model capabilities are not inferred", !CapabilityCatalog.MatchesCapabilities(new CapabilityItem("model:cloud/unknown", "Unknown", CapabilityKind.Model, Local: false), ["Vision"]));
+}
+
+// ---------- hardware compatibility ----------
+{
+    var hardware = new HardwareSnapshot(16L * 1024 * 1024 * 1024, 8, 100L * 1024 * 1024 * 1024);
+    var ok = HardwareCompatibility.Evaluate(hardware, new(8L * 1024 * 1024 * 1024, 10L * 1024 * 1024 * 1024));
+    var no = HardwareCompatibility.Evaluate(hardware, new(32L * 1024 * 1024 * 1024, 10L * 1024 * 1024 * 1024));
+    Check("hardware compatibility accepts conservative estimates", ok.Compatible && ok.Reasons.Count == 1);
+    Check("hardware compatibility rejects insufficient memory", !no.Compatible && no.Reasons.Any(x => x.Contains("memory")));
+    Check("hardware compatibility does not claim unknown GPU support", !HardwareCompatibility.Evaluate(hardware, new(1, 1, 1, true)).Compatible);
+}
+
+// ---------- marketplace manifests and permissions ----------
+{
+    var valid = new MarketplaceManifest("weather.tool", "Weather", "1.2.0", "Example", "plugin", "", ["network"], []);
+    var invalid = valid with { Id = "Weather Tool", Permissions = ["run-shell"] };
+    Check("manifest validation accepts declared safe metadata", MarketplaceManifestValidator.Validate(valid).Valid);
+    Check("manifest validation rejects unsafe/unknown metadata", !MarketplaceManifestValidator.Validate(invalid).Valid);
+    Check("permission vocabulary rejects unknown permissions", CapabilityPermissions.Unknown(["network", "run-shell"]).SequenceEqual(["run-shell"]));
+    var authorization = new CapabilityAuthorization([CapabilityPermission.ReadFiles]);
+    Check("authorization grants declared permissions", authorization.IsAllowed(CapabilityPermission.ReadFiles));
+    Check("authorization denies missing permissions", !authorization.AreAllowed([CapabilityPermission.ReadFiles, CapabilityPermission.Network]));
+    authorization.Grant(CapabilityPermission.Network);
+    authorization.Revoke(CapabilityPermission.ReadFiles);
+    Check("authorization supports grant and revoke", authorization.IsAllowed(CapabilityPermission.Network) && !authorization.IsAllowed(CapabilityPermission.ReadFiles));
+    var manifest = new MarketplaceManifest("demo.tool", "Demo", "1.0.0", "Test", "plugin", new string('a', 64), ["network"], []);
+    var plan = MarketplaceInstallPlanner.Create(manifest, granted: [CapabilityPermission.ReadFiles], integrityVerified: false);
+    Check("marketplace plan blocks unverified packages", plan.Readiness == InstallReadiness.IntegrityUnavailable);
+    var ready = MarketplaceInstallPlanner.Create(manifest, granted: [CapabilityPermission.Network], integrityVerified: true);
+    Check("marketplace plan requires declared permissions", ready.Readiness == InstallReadiness.Ready);
+}
+
+// ---------- identity and pairing primitives ----------
+{
+    var now = DateTimeOffset.UtcNow;
+    using var authority = new PairingAuthority();
+    using var client = new PairingClient();
+    var request = client.CreateRequest("device-a", TimeSpan.FromMinutes(5), now);
+    var approved = authority.Approve(request, now, out var approval);
+    var verified = client.VerifyApproval(approval, authority.Fingerprint, now, out var device);
+    var replay = authority.Approve(request, now, out _);
+    using var expiredClient = new PairingClient();
+    var expired = expiredClient.CreateRequest("device-b", TimeSpan.FromMinutes(1), now.AddMinutes(-2));
+    var expiredApproval = authority.Approve(expired, now, out var expiredText);
+    Check("pairing creates and verifies a signed request", approved && verified && device?.DeviceId == "device-a");
+    Check("pairing rejects nonce replay", !replay);
+    Check("pairing rejects expired approval", !expiredApproval && string.IsNullOrEmpty(expiredText));
+}
 
 // ---------- Crypto ----------
 var key = RandomNumberGenerator.GetBytes(32);

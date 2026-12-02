@@ -27,7 +27,7 @@ public static partial class News
         new("culture-hollywood", "Culture · Hollywood", "Hollywood films entertainment"),
         new("culture-music", "Culture · International music", "international music artists")
     ];
-    static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    static readonly HttpClient http = new(Net.Handler()) { Timeout = TimeSpan.FromSeconds(20) };
 
     public static List<Category> OrderedCategories(IEnumerable<string>? order, IEnumerable<string>? hidden = null)
     {

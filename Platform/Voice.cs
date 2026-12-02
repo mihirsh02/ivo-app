@@ -127,7 +127,7 @@ public static class Voice
             async Task<System.Windows.Media.MediaPlayer> Load(string t)
             {
                 var wav = Louder(voice.StartsWith("kokoro:") ? await Kokoro(t, voice[7..], rate) : await Windows(t, voice, rate), Volume);
-                idle.Stop(); idle.Start();   // the countdown to letting the engine go restarts with each use
+                Idle.Stop(); Idle.Start();   // the countdown to letting the engine go restarts with each use
                 var file = Path.Combine(Path.GetTempPath(), $"ivo-read-{Guid.NewGuid():N}.wav");
                 await File.WriteAllBytesAsync(file, wav);
                 files.Add(file);
@@ -177,14 +177,22 @@ public static class Voice
     // The natural voice's engine (~300 MB) is loaded when you reach for a speaker button, so it's ready by the click, and let go
     // after a minute unused.
     // made on the UI thread whichever thread touches Voice first, or it would never tick; still reading: check again later
-    static readonly System.Windows.Threading.DispatcherTimer idle = new(TimeSpan.FromMinutes(1), System.Windows.Threading.DispatcherPriority.Background,
-        (_, _) => { if (!Busy) { idle!.Stop(); Unload(); } }, System.Windows.Application.Current.Dispatcher) { IsEnabled = false };
+    static System.Windows.Threading.DispatcherTimer? idle;
+    static System.Windows.Threading.DispatcherTimer Idle => idle ??= CreateIdle();
+    static System.Windows.Threading.DispatcherTimer CreateIdle()
+    {
+        System.Windows.Threading.DispatcherTimer? timer = null;
+        timer = new(TimeSpan.FromMinutes(1), System.Windows.Threading.DispatcherPriority.Background,
+            (_, _) => { if (!Busy) { timer!.Stop(); Unload(); } }, System.Windows.Application.Current?.Dispatcher ?? System.Windows.Threading.Dispatcher.CurrentDispatcher)
+            { IsEnabled = false };
+        return timer;
+    }
 
     [System.Runtime.InteropServices.DllImport("psapi.dll")] static extern bool EmptyWorkingSet(nint process);
 
     static void Unload()
     {
-        if (!kokoroGate.Wait(0)) { idle.Start(); return; }   // making audio right now: later
+        if (!kokoroGate.Wait(0)) { Idle.Start(); return; }   // making audio right now: later
         try { foreach (var e in engines.Values) e.Dispose(); engines.Clear(); }
         finally { kokoroGate.Release(); }
         System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
@@ -196,7 +204,7 @@ public static class Voice
     {
         if (voice == "") voice = Default();
         if (!voice.StartsWith("kokoro:") || !KokoroInstalled) return;
-        idle.Stop(); idle.Start();
+        Idle.Stop(); Idle.Start();
         if (engines.Count == 0) _ = Task.Run(async () => { try { await Kokoro("Hi.", voice[7..], 1); } catch { } });
     }
 

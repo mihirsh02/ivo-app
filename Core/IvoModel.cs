@@ -133,7 +133,8 @@ public static class IvoModel
     {
         context?.Dispose(); context = null; seen.Clear();
         weights?.Dispose(); weights = null; loaded = null;
-        GC.Collect();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
     }
 
     // the models you can download in Ivo (Settings → Smarter chat → Browse models): popular open models that talk in the
@@ -196,17 +197,25 @@ public static class IvoModel
         Directory.CreateDirectory(Dir);
         var file = Path.Combine(Dir, o.File);
         var part = file + ".part";
-        using var http = new HttpClient(Net.Handler()) { Timeout = TimeSpan.FromHours(2) };
-        using var res = await http.GetAsync(o.Url, HttpCompletionOption.ResponseHeadersRead, ct);
-        res.EnsureSuccessStatusCode();
-        var total = res.Content.Headers.ContentLength ?? (long)(o.SizeMb * 1024 * 1024);
-        await using (var from = await res.Content.ReadAsStreamAsync(ct))
-        await using (var to = System.IO.File.Create(part))
+        try
         {
-            var buf = new byte[1 << 16]; long got = 0; int n;
-            while ((n = await from.ReadAsync(buf, ct)) > 0) { await to.WriteAsync(buf.AsMemory(0, n), ct); got += n; progress.Report((double)got / total); }
+            using var http = new HttpClient(Net.Handler()) { Timeout = TimeSpan.FromHours(2) };
+            using var res = await http.GetAsync(o.Url, HttpCompletionOption.ResponseHeadersRead, ct);
+            res.EnsureSuccessStatusCode();
+            var total = res.Content.Headers.ContentLength ?? (long)(o.SizeMb * 1024 * 1024);
+            await using (var from = await res.Content.ReadAsStreamAsync(ct))
+            await using (var to = System.IO.File.Create(part))
+            {
+                var buf = new byte[1 << 16]; long got = 0; int n;
+                while ((n = await from.ReadAsync(buf, ct)) > 0) { await to.WriteAsync(buf.AsMemory(0, n), ct); got += n; progress.Report((double)got / total); }
+            }
+            System.IO.File.Move(part, file, overwrite: true);
         }
-        System.IO.File.Move(part, file, overwrite: true);
+        catch
+        {
+            try { if (System.IO.File.Exists(part)) System.IO.File.Delete(part); } catch { /* keep the original failure */ }
+            throw;
+        }
     }
 
 

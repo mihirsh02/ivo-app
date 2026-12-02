@@ -181,17 +181,17 @@ public static class Cli
     // It's a big file, so a generous wait and one retry.
     static (DateTime At, List<string> Ids)? catalogue;
     static readonly SemaphoreSlim catalogueGate = new(1, 1);
+    static readonly System.Net.Http.HttpClient catalogueHttp = new(Net.Handler()) { Timeout = TimeSpan.FromSeconds(90) };
     static async Task<List<string>> Catalogue(CancellationToken ct)
     {
         await catalogueGate.WaitAsync(ct);
         try
         {
             if (catalogue is { } c && DateTime.Now - c.At < TimeSpan.FromHours(1)) return c.Ids;
-            using var web = new System.Net.Http.HttpClient(Net.Handler()) { Timeout = TimeSpan.FromSeconds(90) };
             for (int attempt = 1; ; attempt++)
                 try
                 {
-                    var json = System.Text.Json.Nodes.JsonNode.Parse(await web.GetStringAsync("https://openrouter.ai/api/v1/models", ct));
+                    var json = System.Text.Json.Nodes.JsonNode.Parse(await catalogueHttp.GetStringAsync("https://openrouter.ai/api/v1/models", ct));
                     var ids = (json?["data"] as System.Text.Json.Nodes.JsonArray ?? []).Select(m => (string?)m?["id"] ?? "").Where(x => x != "").ToList();
                     catalogue = (DateTime.Now, ids);
                     return ids;
